@@ -1,155 +1,118 @@
-name: Build Windows & Android
+name: Bootstrap raylib project
 
 on:
   workflow_dispatch:
-    inputs:
-      app_name:
-        description: 'App Display Name'
-        required: true
-        default: 'MyRaylibApp'
-        type: string
-      short_name:
-        description: 'Short filename for EXE/APK (optional, no spaces)'
-        required: false
-        default: 'app'
-        type: string
-      android_package:
-        description: 'Android Package Name'
-        required: true
-        default: 'com.raylib.app'
-        type: string
-      icon_path:
-        description: 'Optional PNG icon path in repo (e.g. icon.png)'
-        required: false
-        default: ''
-        type: string
+
+permissions:
+  contents: write
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure CMake (Windows)
-        run: cmake -B build-win -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build EXE
-        run: cmake --build build-win --config Release
-
-      - name: Rename EXE
-        shell: bash
-        run: |
-          SHORT="${{ inputs.short_name }}"
-          if [ -z "$SHORT" ]; then SHORT="app"; fi
-          cp build-win/Release/app.exe "build-win/Release/${SHORT}.exe"
-          echo "EXE_NAME=${SHORT}.exe" >> $GITHUB_ENV
-
-      - name: Upload Windows EXE
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.short_name || 'app' }}-windows
-          path: build-win/Release/${{ env.EXE_NAME }}
-
-  build-android:
+  setup:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Android SDK/NDK paths
+      - name: Generate main.cpp and CMakeLists.txt
         run: |
-          NDK_PATH=$(ls -d ${ANDROID_SDK_ROOT}/ndk/* | sort -V | tail -n 1)
-          BUILD_TOOLS=$(ls -d ${ANDROID_SDK_ROOT}/build-tools/* | sort -V | tail -n 1)
-          PLATFORM_DIR=$(ls -d ${ANDROID_SDK_ROOT}/platforms/android-* | sort -V | tail -n 1)
-          echo "NDK_PATH=$NDK_PATH" >> $GITHUB_ENV
-          echo "BUILD_TOOLS=$BUILD_TOOLS" >> $GITHUB_ENV
-          echo "ANDROID_JAR=$PLATFORM_DIR/android.jar" >> $GITHUB_ENV
+          cat << 'EOF' > main.cpp
+          #include "raylib.h"
+          #define RAYGUI_IMPLEMENTATION
+          #include "raygui.h"
 
-      - name: Configure & Build libmain.so (CMake + NDK)
+          int main() {
+              SetConfigFlags(FLAG_WINDOW_HIGHDPI | FLAG_MSAA_4X_HINT);
+              InitWindow(800, 600, "raylib 3D + GUI");
+              SetTargetFPS(60);
+
+              // Multiples of 10 keep the built-in font crisp (no blur, no .ttf needed)
+              GuiSetStyle(DEFAULT, TEXT_SIZE, 20);
+              GuiSetStyle(DEFAULT, BASE_COLOR_NORMAL, 0x2b2b2bff);
+              GuiSetStyle(DEFAULT, TEXT_COLOR_NORMAL, 0xffffffff);
+              GuiSetStyle(DEFAULT, BORDER_COLOR_NORMAL, 0x555555ff);
+
+              Camera3D cam = { 0 };
+              cam.position = { 4.0f, 4.0f, 4.0f };
+              cam.target = { 0.0f, 0.0f, 0.0f };
+              cam.up = { 0.0f, 1.0f, 0.0f };
+              cam.fovy = 45.0f;
+              cam.projection = CAMERA_PERSPECTIVE;
+
+              int score = 0;
+
+              while (!WindowShouldClose()) {
+                  UpdateCamera(&cam, CAMERA_ORBITAL);
+
+                  BeginDrawing();
+                  ClearBackground({ 24, 24, 28, 255 });
+
+                  BeginMode3D(cam);
+                      DrawGrid(10, 1.0f);
+                      DrawCube({ 0.0f, 1.0f, 0.0f }, 2.0f, 2.0f, 2.0f, { 235, 87, 87, 255 });
+                      DrawCubeWires({ 0.0f, 1.0f, 0.0f }, 2.0f, 2.0f, 2.0f, WHITE);
+                  EndMode3D();
+
+                  DrawText(TextFormat("Score: %i", score), 20, 20, 30, WHITE);
+                  if (GuiButton({ 20, 65, 160, 44 }, "Score +1")) {
+                      score++;
+                  }
+
+                  EndDrawing();
+              }
+
+              CloseWindow();
+              return 0;
+          }
+          EOF
+
+          cat << 'EOF' > CMakeLists.txt
+          cmake_minimum_required(VERSION 3.14)
+          project(App C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+
+          include(FetchContent)
+
+          if(ANDROID)
+              set(PLATFORM "Android" CACHE STRING "" FORCE)
+              set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          else()
+              set(PLATFORM "Desktop" CACHE STRING "" FORCE)
+          endif()
+
+          FetchContent_Declare(
+              raylib
+              GIT_REPOSITORY https://github.com/raysan5/raylib.git
+              GIT_TAG 5.5
+              GIT_SHALLOW TRUE
+          )
+          FetchContent_MakeAvailable(raylib)
+
+          FetchContent_Declare(
+              raygui
+              GIT_REPOSITORY https://github.com/raysan5/raygui.git
+              GIT_TAG 4.0
+              GIT_SHALLOW TRUE
+          )
+          FetchContent_MakeAvailable(raygui)
+
+          if(ANDROID)
+              add_library(main SHARED main.cpp)
+              target_include_directories(main PRIVATE ${raygui_SOURCE_DIR}/src)
+              target_link_libraries(main PRIVATE raylib)
+              set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
+          else()
+              add_executable(app main.cpp)
+              target_include_directories(app PRIVATE ${raygui_SOURCE_DIR}/src)
+              target_link_libraries(app PRIVATE raylib)
+              if(WIN32)
+                  target_link_options(app PRIVATE -mwindows)
+              endif()
+          endif()
+          EOF
+
+      - name: Commit & Push generated files
         run: |
-          cmake -B build-android \
-            -DCMAKE_TOOLCHAIN_FILE=$NDK_PATH/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-24 \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-android --parallel
-
-      - name: Package & Sign APK (no Gradle)
-        run: |
-          APP_NAME="${{ inputs.app_name }}"
-          SHORT="${{ inputs.short_name }}"
-          PKG="${{ inputs.android_package }}"
-          ICON="${{ inputs.icon_path }}"
-
-          if [ -z "$SHORT" ]; then SHORT="app"; fi
-
-          mkdir -p apk/lib/arm64-v8a
-          cp build-android/libmain.so apk/lib/arm64-v8a/
-
-          ICON_ATTR=""
-          RES_ARGS=""
-          if [ -n "$ICON" ] && [ -f "$ICON" ]; then
-            mkdir -p res/mipmap-xxxhdpi
-            cp "$ICON" res/mipmap-xxxhdpi/ic_launcher.png
-            $BUILD_TOOLS/aapt2 compile --dir res -o compiled_res.zip
-            RES_ARGS="compiled_res.zip"
-            ICON_ATTR='android:icon="@mipmap/ic_launcher"'
-          fi
-
-          cat << MANIFEST > AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="${PKG}"
-              android:versionCode="1"
-              android:versionName="1.0">
-              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
-              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
-              <application
-                  android:label="${APP_NAME}"
-                  ${ICON_ATTR}
-                  android:hasCode="false">
-                  <activity
-                      android:name="android.app.NativeActivity"
-                      android:label="${APP_NAME}"
-                      android:configChanges="orientation|keyboardHidden|screenSize"
-                      android:exported="true">
-                      <meta-data android:name="android.app.lib_name" android:value="main" />
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          MANIFEST
-
-          $BUILD_TOOLS/aapt2 link \
-            -o unsigned.apk \
-            -I $ANDROID_JAR \
-            --manifest AndroidManifest.xml \
-            --min-sdk-version 24 \
-            --target-sdk-version 34 \
-            $RES_ARGS
-
-          cd apk && zip -r ../unsigned.apk lib && cd ..
-
-          $BUILD_TOOLS/zipalign -f 4 unsigned.apk aligned.apk
-
-          keytool -genkeypair -v -keystore debug.keystore \
-            -storepass android -alias androiddebugkey -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-
-          $BUILD_TOOLS/apksigner sign \
-            --ks debug.keystore \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            --out "${SHORT}.apk" \
-            aligned.apk
-
-          echo "APK_NAME=${SHORT}.apk" >> $GITHUB_ENV
-
-      - name: Upload Android APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.short_name || 'app' }}-android
-          path: ${{ env.APK_NAME }}
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add main.cpp CMakeLists.txt
+          git commit -m "Bootstrap main.cpp and CMakeLists.txt" || exit 0
+          git push
