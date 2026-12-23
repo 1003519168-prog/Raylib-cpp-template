@@ -15,6 +15,7 @@ static const char* GROQ_API_KEY = "gsk_iXrCs5gmJ4enL8p8Mm19WGdyb3FYrs9WTE3Zy1RRS
 
 #include "raylib.h"
 #include "raymath.h"
+#include "rlgl.h"
 #define RAYGUI_IMPLEMENTATION
 #include "raygui.h"
 
@@ -524,6 +525,7 @@ int main() {
     InitWindow(900, 680, "3D Chess vs Groq");
 #endif
     SetTargetFPS(60);
+    rlSetClipPlanes(0.5, 50.0); // Fixes mobile 16-bit depth buffer tearing
 
     // Multiples of 10 keep built-in font crisp (no blur, no .ttf needed)
     GuiSetStyle(DEFAULT, TEXT_SIZE, 20);
