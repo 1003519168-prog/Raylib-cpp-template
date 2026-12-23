@@ -13,6 +13,12 @@ static const char* GROQ_API_KEY = "gsk_iXrCs5gmJ4enL8p8Mm19WGdyb3FYrs9WTE3Zy1RRS
 #include <winhttp.h>
 #endif
 
+#ifdef __ANDROID__
+#include <jni.h>
+#include <android_native_app_glue.h>
+extern "C" struct android_app* GetAndroidApp(void);
+#endif
+
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
@@ -393,7 +399,7 @@ static bool TryLocalAI(std::string& outSource) {
         pick = best[GetRandomValue(0, (int)best.size() - 1)];
     }
     if (IsPromotionMove(pick.r1, pick.c1, pick.r2)) pick.promo = 'q';
-    outSource = "Local AI";
+    if (outSource.empty()) outSource = "Local AI";
     return ApplyMove(pick.r1, pick.c1, pick.r2, pick.c2, pick.promo);
 }
 
@@ -440,14 +446,109 @@ static std::string CallGroqAPI(const std::string& key, const std::string& fen, i
     WinHttpCloseHandle(hSession);
     return resp;
 }
+#endif
 
+#ifdef __ANDROID__
+static std::string CallGroqAPI(const std::string& key, const std::string& fen, int elo) {
+    float temp = 0.9f - (float)(elo - 400) / 2500.0f;
+    if (temp < 0.1f) temp = 0.1f;
+    if (temp > 0.95f) temp = 0.95f;
+
+    char tempBuf[16];
+    snprintf(tempBuf, sizeof(tempBuf), "%.2f", temp);
+
+    std::string body =
+        "{\"model\":\"llama-3.1-8b-instant\",\"temperature\":" + std::string(tempBuf) + ",\"max_tokens\":10,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"Play Black at roughly " + std::to_string(elo) +
+        " Elo. Chess FEN: " + fen +
+        ". Reply with ONLY one legal Black move in UCI format (e.g. e7e5 or e7e8q). No explanation.\"}]}";
+
+    struct android_app* app = GetAndroidApp();
+    if (!app || !app->activity || !app->activity->vm) return "";
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    JavaVM* vm = app->activity->vm;
+    if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return "";
+        attached = true;
+    }
+
+    std::string result;
+    do {
+        jclass urlClass = env->FindClass("java/net/URL");
+        jmethodID urlCtor = env->GetMethodID(urlClass, "<init>", "(Ljava/lang/String;)V");
+        jstring jUrlStr = env->NewStringUTF("https://api.groq.com/openai/v1/chat/completions");
+        jobject urlObj = env->NewObject(urlClass, urlCtor, jUrlStr);
+
+        jmethodID openConn = env->GetMethodID(urlClass, "openConnection", "()Ljava/net/URLConnection;");
+        jobject conn = env->CallObjectMethod(urlObj, openConn);
+        jclass httpClass = env->FindClass("java/net/HttpURLConnection");
+
+        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setRequestMethod", "(Ljava/lang/String;)V"),
+                            env->NewStringUTF("POST"));
+        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setDoOutput", "(Z)V"), JNI_TRUE);
+        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setConnectTimeout", "(I)V"), 8000);
+        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setReadTimeout", "(I)V"), 8000);
+
+        jmethodID setHeader = env->GetMethodID(httpClass, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
+        env->CallVoidMethod(conn, setHeader, env->NewStringUTF("Content-Type"), env->NewStringUTF("application/json"));
+        std::string auth = "Bearer " + key;
+        env->CallVoidMethod(conn, setHeader, env->NewStringUTF("Authorization"), env->NewStringUTF(auth.c_str()));
+
+        jobject outStream = env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getOutputStream", "()Ljava/io/OutputStream;"));
+        jclass outClass = env->FindClass("java/io/OutputStream");
+        jbyteArray jBody = env->NewByteArray((jsize)body.size());
+        env->SetByteArrayRegion(jBody, 0, (jsize)body.size(), (const jbyte*)body.data());
+        env->CallVoidMethod(outStream, env->GetMethodID(outClass, "write", "([B)V"), jBody);
+        env->CallVoidMethod(outStream, env->GetMethodID(outClass, "flush", "()V"));
+        env->CallVoidMethod(outStream, env->GetMethodID(outClass, "close", "()V"));
+
+        if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+        jint code = env->CallIntMethod(conn, env->GetMethodID(httpClass, "getResponseCode", "()I"));
+        jobject inStream = (code >= 200 && code < 300)
+            ? env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getInputStream", "()Ljava/io/InputStream;"))
+            : env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getErrorStream", "()Ljava/io/InputStream;"));
+        if (!inStream || env->ExceptionCheck()) { env->ExceptionClear(); break; }
+
+        jclass inClass = env->FindClass("java/io/InputStream");
+        jmethodID readMethod = env->GetMethodID(inClass, "read", "([B)I");
+        jbyteArray buf = env->NewByteArray(1024);
+        while (true) {
+            jint n = env->CallIntMethod(inStream, readMethod, buf);
+            if (n <= 0) break;
+            jbyte* bytes = env->GetByteArrayElements(buf, nullptr);
+            result.append((const char*)bytes, (size_t)n);
+            env->ReleaseByteArrayElements(buf, bytes, JNI_ABORT);
+        }
+        env->CallVoidMethod(inStream, env->GetMethodID(inClass, "close", "()V"));
+        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "disconnect", "()V"));
+    } while (false);
+
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) vm->DetachCurrentThread();
+    return result;
+}
+#endif
+
+#if defined(_WIN32) || defined(__ANDROID__)
 static bool TryGroqMove(std::string& outSource) {
     std::string key = GROQ_API_KEY;
-    if (key.empty() || key == "YOUR_GROQ_API_KEY_HERE") return false;
+    if (key.empty() || key == "YOUR_GROQ_API_KEY_HERE") {
+        outSource = "Local (No Key)";
+        return false;
+    }
 
     std::string resp = CallGroqAPI(key, BoardToFEN(gs), aiElo);
+    if (resp.empty()) {
+        outSource = "Local (HTTP Fail)";
+        return false;
+    }
     auto pos = resp.find("\"content\":\"");
-    if (pos == std::string::npos) return false;
+    if (pos == std::string::npos) {
+        outSource = "Local (Bad API Resp)";
+        return false;
+    }
     pos += 11;
     std::string text;
     while (pos < resp.size() && resp[pos] != '"') text += resp[pos++];
@@ -469,6 +570,7 @@ static bool TryGroqMove(std::string& outSource) {
             }
         }
     }
+    outSource = "Local (Groq Illegal)";
     return false;
 }
 #endif
@@ -680,8 +782,9 @@ int main() {
 
         if (aiPending && !gameOver) {
             aiPending = false;
+            aiSource = "";
             bool moved = false;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
             moved = TryGroqMove(aiSource);
 #endif
             if (!moved) TryLocalAI(aiSource);
