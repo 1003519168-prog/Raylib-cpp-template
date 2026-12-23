@@ -482,35 +482,37 @@ static void DrawPiece3D(int p, Vector3 pos) {
     Color trim = isWhite ? Color{ 180, 175, 160, 255 } : Color{ 95, 102, 122, 255 };
     Color edge = isWhite ? Color{ 90, 88, 82, 255 }    : Color{ 170, 178, 200, 255 };
     int a = abs(p);
+    float by = pos.y;
 
-    DrawCylinder({pos.x, 0.04f, pos.z}, 0.36f, 0.32f, 0.14f, 12, trim);
-    DrawCylinderWires({pos.x, 0.04f, pos.z}, 0.36f, 0.32f, 0.14f, 12, edge);
+    // Base sits cleanly above the board at pos.y (0.08f) with zero Z-fighting
+    DrawCylinder({pos.x, by, pos.z}, 0.36f, 0.32f, 0.14f, 12, trim);
+    DrawCylinderWires({pos.x, by, pos.z}, 0.36f, 0.32f, 0.14f, 12, edge);
 
     if (a == 1) {
-        DrawCylinder({pos.x, 0.20f, pos.z}, 0.24f, 0.16f, 0.30f, 12, col);
-        DrawSphere({pos.x, 0.62f, pos.z}, 0.17f, col);
-        DrawSphereWires({pos.x, 0.62f, pos.z}, 0.17f, 6, 8, edge);
+        DrawCylinder({pos.x, by + 0.16f, pos.z}, 0.24f, 0.16f, 0.30f, 12, col);
+        DrawSphere({pos.x, by + 0.58f, pos.z}, 0.17f, col);
+        DrawSphereWires({pos.x, by + 0.58f, pos.z}, 0.17f, 6, 8, edge);
     } else if (a == 2) {
-        DrawCylinder({pos.x, 0.20f, pos.z}, 0.26f, 0.22f, 0.30f, 12, col);
-        DrawCube({pos.x, 0.68f, pos.z}, 0.26f, 0.36f, 0.44f, col);
-        DrawCubeWires({pos.x, 0.68f, pos.z}, 0.26f, 0.36f, 0.44f, edge);
+        DrawCylinder({pos.x, by + 0.16f, pos.z}, 0.26f, 0.22f, 0.30f, 12, col);
+        DrawCube({pos.x, by + 0.64f, pos.z}, 0.26f, 0.36f, 0.44f, col);
+        DrawCubeWires({pos.x, by + 0.64f, pos.z}, 0.26f, 0.36f, 0.44f, edge);
     } else if (a == 3) {
-        DrawCylinder({pos.x, 0.20f, pos.z}, 0.26f, 0.18f, 0.52f, 12, col);
-        DrawSphere({pos.x, 0.84f, pos.z}, 0.16f, col);
-        DrawSphereWires({pos.x, 0.84f, pos.z}, 0.16f, 6, 8, edge);
+        DrawCylinder({pos.x, by + 0.16f, pos.z}, 0.26f, 0.18f, 0.52f, 12, col);
+        DrawSphere({pos.x, by + 0.80f, pos.z}, 0.16f, col);
+        DrawSphereWires({pos.x, by + 0.80f, pos.z}, 0.16f, 6, 8, edge);
     } else if (a == 4) {
-        DrawCylinder({pos.x, 0.20f, pos.z}, 0.28f, 0.24f, 0.48f, 12, col);
-        DrawCube({pos.x, 0.78f, pos.z}, 0.44f, 0.18f, 0.44f, col);
-        DrawCubeWires({pos.x, 0.78f, pos.z}, 0.44f, 0.18f, 0.44f, edge);
+        DrawCylinder({pos.x, by + 0.16f, pos.z}, 0.28f, 0.24f, 0.48f, 12, col);
+        DrawCube({pos.x, by + 0.74f, pos.z}, 0.44f, 0.18f, 0.44f, col);
+        DrawCubeWires({pos.x, by + 0.74f, pos.z}, 0.44f, 0.18f, 0.44f, edge);
     } else if (a == 5) {
-        DrawCylinder({pos.x, 0.20f, pos.z}, 0.30f, 0.20f, 0.68f, 12, col);
-        DrawSphere({pos.x, 1.00f, pos.z}, 0.20f, trim);
-        DrawSphereWires({pos.x, 1.00f, pos.z}, 0.20f, 6, 8, edge);
+        DrawCylinder({pos.x, by + 0.16f, pos.z}, 0.30f, 0.20f, 0.68f, 12, col);
+        DrawSphere({pos.x, by + 0.96f, pos.z}, 0.20f, trim);
+        DrawSphereWires({pos.x, by + 0.96f, pos.z}, 0.20f, 6, 8, edge);
     } else if (a == 6) {
-        DrawCylinder({pos.x, 0.20f, pos.z}, 0.32f, 0.22f, 0.78f, 12, col);
-        DrawCube({pos.x, 1.15f, pos.z}, 0.10f, 0.28f, 0.10f, trim);
-        DrawCube({pos.x, 1.18f, pos.z}, 0.26f, 0.08f, 0.08f, trim);
-        DrawCubeWires({pos.x, 1.15f, pos.z}, 0.10f, 0.28f, 0.10f, edge);
+        DrawCylinder({pos.x, by + 0.16f, pos.z}, 0.32f, 0.22f, 0.78f, 12, col);
+        DrawCube({pos.x, by + 1.11f, pos.z}, 0.10f, 0.28f, 0.10f, trim);
+        DrawCube({pos.x, by + 1.14f, pos.z}, 0.26f, 0.08f, 0.08f, trim);
+        DrawCubeWires({pos.x, by + 1.11f, pos.z}, 0.10f, 0.28f, 0.10f, edge);
     }
 }
 
@@ -518,7 +520,7 @@ int main() {
 #ifdef __ANDROID__
     InitWindow(0, 0, "3D Chess");
 #else
-    SetConfigFlags(FLAG_WINDOW_HIGHDPI | FLAG_MSAA_4X_HINT);
+    SetConfigFlags(FLAG_WINDOW_HIGHDPI | FLAG_VSYNC_HINT);
     InitWindow(900, 680, "3D Chess vs Groq");
 #endif
     SetTargetFPS(60);
@@ -605,7 +607,8 @@ int main() {
         ClearBackground({ 22, 24, 30, 255 });
 
         BeginMode3D(cam);
-            DrawCube({ 0.0f, -0.32f, 0.0f }, 8.3f, 0.30f, 8.3f, { 55, 42, 32, 255 });
+            // Solid board frame strictly BELOW the squares (top at y = -0.25f)
+            DrawCube({ 0.0f, -0.35f, 0.0f }, 8.4f, 0.20f, 8.4f, { 45, 34, 26, 255 });
 
             for (int r = 0; r < 8; r++) {
                 for (int c = 0; c < 8; c++) {
@@ -614,8 +617,13 @@ int main() {
                     Color sq = light ? Color{ 212, 198, 172, 255 } : Color{ 98, 72, 54, 255 };
                     if (r == selR && c == selC) sq = Color{ 90, 180, 255, 255 };
                     else if (selR != -1 && IsLegalMoveInCache(selR, selC, r, c)) sq = Color{ 100, 210, 120, 255 };
-                    DrawCube({p.x, -0.15f, p.z}, 1.0f, 0.30f, 1.0f, sq);
-                    if (gs.b[r][c] != 0) DrawPiece3D(gs.b[r][c], p);
+
+                    // Squares sit from y = -0.20f to y = 0.00f, 0.98f wide (zero overlapping faces)
+                    DrawCube({ p.x, -0.10f, p.z }, 0.98f, 0.20f, 0.98f, sq);
+
+                    if (gs.b[r][c] != 0) {
+                        DrawPiece3D(gs.b[r][c], { p.x, 0.08f, p.z });
+                    }
                 }
             }
         EndMode3D();
@@ -625,7 +633,7 @@ int main() {
             for (int c = 0; c < 8; c++) {
                 int p = gs.b[r][c];
                 if (p == 0) continue;
-                Vector3 top = { (c - 3.5f) * 1.0f, 1.32f, (r - 3.5f) * 1.0f };
+                Vector3 top = { (c - 3.5f) * 1.0f, 1.40f, (r - 3.5f) * 1.0f };
                 Vector2 sc = GetWorldToScreen(top, cam);
                 char txt[2] = { (char)toupper(PieceChar(p)), '\0' };
                 Color fg = (p > 0) ? WHITE : Color{ 190, 200, 220, 255 };
