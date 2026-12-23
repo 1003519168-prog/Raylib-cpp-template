@@ -24,6 +24,7 @@ static const char* GROQ_API_KEY = "gsk_iXrCs5gmJ4enL8p8Mm19WGdyb3FYrs9WTE3Zy1RRS
 #include <cmath>
 #include <cctype>
 #include <algorithm>
+#include <cstdio>
 
 // Pieces: >0 White, <0 Black. 1=P, 2=N, 3=B, 4=R, 5=Q, 6=K
 struct GameState {
@@ -36,15 +37,28 @@ struct GameState {
 
 struct Move {
     int r1, c1, r2, c2;
-    char promo = 0; // 'q' etc.
+    char promo = 0; // 'q', 'r', 'b', 'n', or 0
 };
 
 static GameState gs;
 static int selR = -1, selC = -1;
 static bool gameOver = false;
+static bool promoPending = false;
+static int promoR1 = -1, promoC1 = -1, promoR2 = -1, promoC2 = -1;
+
+// Chess.com-style Glicko-1 Rating
+static float playerElo = 400.0f;
+static float playerRD  = 350.0f; // Starts uncertain, shrinks toward 50
+static int   aiElo     = 400;    // Matches your earned rating (400..2400)
+
 static std::string statusText = "White to move";
 static std::string lastMoveText = "";
 static std::vector<Move> legalCache;
+
+static void ClampElo() {
+    if (aiElo < 400) aiElo = 400;
+    if (aiElo > 2400) aiElo = 2400;
+}
 
 static void ResetBoard() {
     const int back[8] = {4, 2, 3, 5, 6, 3, 2, 4};
@@ -61,6 +75,7 @@ static void ResetBoard() {
     gs.wCastleK = gs.wCastleQ = gs.bCastleK = gs.bCastleQ = true;
     gs.epR = gs.epC = -1;
     selR = selC = -1;
+    promoPending = false;
     gameOver = false;
     statusText = "White to move";
     lastMoveText = "";
@@ -71,6 +86,17 @@ static char PieceChar(int p) {
     const char* s = ".PNBRQK";
     char ch = (a >= 1 && a <= 6) ? s[a] : '.';
     return p < 0 ? (char)tolower(ch) : ch;
+}
+
+static int PromoCharToVal(char ch, bool isWhite) {
+    int v = 5;
+    switch ((char)tolower(ch)) {
+        case 'r': v = 4; break;
+        case 'b': v = 3; break;
+        case 'n': v = 2; break;
+        case 'q': default: v = 5; break;
+    }
+    return isWhite ? v : -v;
 }
 
 static std::string BoardToFEN(const GameState& s) {
@@ -117,7 +143,7 @@ static bool IsPathClear(const GameState& s, int r1, int c1, int r2, int c2) {
 }
 
 static bool IsSquareAttacked(const GameState& s, int tr, int tc, bool byWhite) {
-    int pawnDir = byWhite ? 1 : -1; // Pawns attacking tr,tc sit at tr + pawnDir
+    int pawnDir = byWhite ? 1 : -1;
     int pr = tr + pawnDir;
     if (pr >= 0 && pr < 8) {
         int pVal = byWhite ? 1 : -1;
@@ -167,9 +193,9 @@ static GameState MakeMoveCopy(const GameState& s, const Move& m) {
         if (m.c2 == 2) { n.b[m.r1][3] = n.b[m.r1][0]; n.b[m.r1][0] = 0; }
     }
 
-    // Auto-promote to Queen
-    if (p == 1 && m.r2 == 0) n.b[m.r2][m.c2] = 5;
-    if (p == -1 && m.r2 == 7) n.b[m.r2][m.c2] = -5;
+    // Explicit promotion (no forced auto-queen)
+    if (p == 1 && m.r2 == 0) n.b[m.r2][m.c2] = PromoCharToVal(m.promo ? m.promo : 'q', true);
+    if (p == -1 && m.r2 == 7) n.b[m.r2][m.c2] = PromoCharToVal(m.promo ? m.promo : 'q', false);
 
     // Update castling rights
     if (p == 6) { n.wCastleK = n.wCastleQ = false; }
@@ -221,7 +247,6 @@ static bool IsPseudoLegal(const GameState& s, int r1, int c1, int r2, int c2) {
     if (a == 5) return ((adr == adc) || (dr == 0 || dc == 0)) && IsPathClear(s, r1, c1, r2, c2);
     if (a == 6) {
         if (adr <= 1 && adc <= 1) return true;
-        // Castling
         if (dr == 0 && adc == 2 && !IsInCheck(s, s.whiteTurn)) {
             int row = s.whiteTurn ? 7 : 0;
             if (r1 == row && c1 == 4) {
@@ -272,11 +297,39 @@ static bool IsLegalMoveInCache(int r1, int c1, int r2, int c2) {
     return false;
 }
 
-static std::string MoveToUCI(int r1, int c1, int r2, int c2) {
+static bool IsPromotionMove(int r1, int c1, int r2) {
+    int p = gs.b[r1][c1];
+    return (p == 1 && r2 == 0) || (p == -1 && r2 == 7);
+}
+
+static std::string MoveToUCI(int r1, int c1, int r2, int c2, char promo) {
     std::string s;
     s += (char)('a' + c1); s += (char)('8' - r1);
     s += (char)('a' + c2); s += (char)('8' - r2);
+    if (promo) s += (char)tolower(promo);
     return s;
+}
+
+static void UpdateGlicko(float score) {
+    // score: 1.0 = win, 0.5 = draw, 0.0 = loss
+    const float q = 0.00575646273f; // ln(10) / 400
+    float oppRD = 100.0f;
+    float g = 1.0f / sqrtf(1.0f + 3.0f * q * q * oppRD * oppRD / (PI * PI));
+    float E = 1.0f / (1.0f + powf(10.0f, -g * (playerElo - (float)aiElo) / 400.0f));
+    float d2 = 1.0f / (q * q * g * g * E * (1.0f - E));
+    float denom = 1.0f / (playerRD * playerRD) + 1.0f / d2;
+
+    float delta = (q / denom) * g * (score - E);
+    playerElo += delta;
+    playerRD = sqrtf(1.0f / denom);
+
+    if (playerElo < 100.0f) playerElo = 100.0f;
+    if (playerElo > 3000.0f) playerElo = 3000.0f;
+    if (playerRD < 50.0f) playerRD = 50.0f;
+    if (playerRD > 350.0f) playerRD = 350.0f;
+
+    aiElo = (int)roundf(playerElo);
+    ClampElo();
 }
 
 static void RefreshStatus() {
@@ -284,18 +337,32 @@ static void RefreshStatus() {
     bool inChk = IsInCheck(gs, gs.whiteTurn);
     if (legalCache.empty()) {
         gameOver = true;
-        if (inChk) statusText = gs.whiteTurn ? "Checkmate! Black wins" : "Checkmate! White wins";
-        else statusText = "Stalemate (Draw)";
+        int oldElo = (int)roundf(playerElo);
+        if (inChk) {
+            if (gs.whiteTurn) {
+                UpdateGlicko(0.0f);
+                int diff = (int)roundf(playerElo) - oldElo;
+                statusText = TextFormat("Checkmate! Black wins (%d Elo)", diff);
+            } else {
+                UpdateGlicko(1.0f);
+                int diff = (int)roundf(playerElo) - oldElo;
+                statusText = TextFormat("Checkmate! White wins (+%d Elo)", diff);
+            }
+        } else {
+            UpdateGlicko(0.5f);
+            int diff = (int)roundf(playerElo) - oldElo;
+            statusText = TextFormat("Stalemate (%s%d Elo)", diff >= 0 ? "+" : "", diff);
+        }
     } else {
         if (inChk) statusText = gs.whiteTurn ? "White in CHECK!" : "Black in CHECK!";
         else statusText = gs.whiteTurn ? "White to move" : "Black thinking...";
     }
 }
 
-static bool ApplyMove(int r1, int c1, int r2, int c2) {
+static bool ApplyMove(int r1, int c1, int r2, int c2, char promo = 0) {
     if (!IsLegalMoveInCache(r1, c1, r2, c2)) return false;
-    gs = MakeMoveCopy(gs, {r1, c1, r2, c2, 0});
-    lastMoveText = MoveToUCI(r1, c1, r2, c2);
+    gs = MakeMoveCopy(gs, {r1, c1, r2, c2, promo});
+    lastMoveText = MoveToUCI(r1, c1, r2, c2, promo);
     RefreshStatus();
     return true;
 }
@@ -310,24 +377,39 @@ static int PieceValue(int p) {
 
 static bool TryLocalAI(std::string& outSource) {
     if (legalCache.empty()) return false;
-    int bestScore = -999;
-    std::vector<Move> best;
-    for (const auto& m : legalCache) {
-        int score = PieceValue(gs.b[m.r2][m.c2]) * 10 + (m.r2 - m.r1);
-        if (score > bestScore) { bestScore = score; best.clear(); best.push_back(m); }
-        else if (score == bestScore) best.push_back(m);
+    int randomChance = (aiElo < 900) ? 55 : (aiElo < 1300) ? 25 : 5;
+    Move pick;
+    if (GetRandomValue(1, 100) <= randomChance) {
+        pick = legalCache[GetRandomValue(0, (int)legalCache.size() - 1)];
+    } else {
+        int bestScore = -999;
+        std::vector<Move> best;
+        for (const auto& m : legalCache) {
+            int score = PieceValue(gs.b[m.r2][m.c2]) * 10 + (m.r2 - m.r1);
+            if (score > bestScore) { bestScore = score; best.clear(); best.push_back(m); }
+            else if (score == bestScore) best.push_back(m);
+        }
+        pick = best[GetRandomValue(0, (int)best.size() - 1)];
     }
-    Move pick = best[GetRandomValue(0, (int)best.size() - 1)];
+    if (IsPromotionMove(pick.r1, pick.c1, pick.r2)) pick.promo = 'q';
     outSource = "Local AI";
-    return ApplyMove(pick.r1, pick.c1, pick.r2, pick.c2);
+    return ApplyMove(pick.r1, pick.c1, pick.r2, pick.c2, pick.promo);
 }
 
 #ifdef _WIN32
-static std::string CallGroqAPI(const std::string& key, const std::string& fen) {
+static std::string CallGroqAPI(const std::string& key, const std::string& fen, int elo) {
+    float temp = 0.9f - (float)(elo - 400) / 2500.0f;
+    if (temp < 0.1f) temp = 0.1f;
+    if (temp > 0.95f) temp = 0.95f;
+
+    char tempBuf[16];
+    snprintf(tempBuf, sizeof(tempBuf), "%.2f", temp);
+
     std::string body =
-        "{\"model\":\"llama-3.1-8b-instant\",\"temperature\":0.2,\"max_tokens\":10,"
-        "\"messages\":[{\"role\":\"user\",\"content\":\"Chess FEN: " + fen +
-        ". Reply with ONLY one legal Black move in UCI format (e.g. e7e5). No explanation.\"}]}";
+        "{\"model\":\"llama-3.1-8b-instant\",\"temperature\":" + std::string(tempBuf) + ",\"max_tokens\":10,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"Play Black at roughly " + std::to_string(elo) +
+        " Elo. Chess FEN: " + fen +
+        ". Reply with ONLY one legal Black move in UCI format (e.g. e7e5 or e7e8q). No explanation.\"}]}";
 
     std::wstring wkey(key.begin(), key.end());
     std::wstring headers = L"Content-Type: application/json\r\nAuthorization: Bearer " + wkey + L"\r\n";
@@ -362,7 +444,7 @@ static bool TryGroqMove(std::string& outSource) {
     std::string key = GROQ_API_KEY;
     if (key.empty() || key == "YOUR_GROQ_API_KEY_HERE") return false;
 
-    std::string resp = CallGroqAPI(key, BoardToFEN(gs));
+    std::string resp = CallGroqAPI(key, BoardToFEN(gs), aiElo);
     auto pos = resp.find("\"content\":\"");
     if (pos == std::string::npos) return false;
     pos += 11;
@@ -375,8 +457,13 @@ static bool TryGroqMove(std::string& outSource) {
         if (fc >= 'a' && fc <= 'h' && fr >= '1' && fr <= '8' &&
             tc >= 'a' && tc <= 'h' && tr >= '1' && tr <= '8') {
             int c1 = fc - 'a', r1 = '8' - fr, c2 = tc - 'a', r2 = '8' - tr;
-            if (ApplyMove(r1, c1, r2, c2)) {
-                outSource = "Groq";
+            char promo = 0;
+            if (i + 4 < text.size()) {
+                char pc = (char)tolower(text[i + 4]);
+                if (pc == 'q' || pc == 'r' || pc == 'b' || pc == 'n') promo = pc;
+            }
+            if (ApplyMove(r1, c1, r2, c2, promo)) {
+                outSource = TextFormat("Groq %d", aiElo);
                 return true;
             }
         }
@@ -390,32 +477,40 @@ static Vector3 CellCenter(int r, int c) {
 }
 
 static void DrawPiece3D(int p, Vector3 pos) {
-    Color col = (p > 0) ? RAYWHITE : Color{ 48, 48, 58, 255 };
-    Color trim = (p > 0) ? Color{ 195, 195, 205, 255 } : Color{ 120, 120, 140, 255 };
+    bool isWhite = (p > 0);
+    Color col  = isWhite ? Color{ 242, 240, 232, 255 } : Color{ 42, 46, 58, 255 };
+    Color trim = isWhite ? Color{ 180, 175, 160, 255 } : Color{ 95, 102, 122, 255 };
+    Color edge = isWhite ? Color{ 90, 88, 82, 255 }    : Color{ 170, 178, 200, 255 };
     int a = abs(p);
-    // Cleanly stacked above y = 0.0f to eliminate Z-fighting with the board
-    DrawCylinder({pos.x, 0.02f, pos.z}, 0.36f, 0.32f, 0.14f, 16, trim);
+
+    DrawCylinder({pos.x, 0.04f, pos.z}, 0.36f, 0.32f, 0.14f, 12, trim);
+    DrawCylinderWires({pos.x, 0.04f, pos.z}, 0.36f, 0.32f, 0.14f, 12, edge);
+
     if (a == 1) {
-        DrawCylinder({pos.x, 0.16f, pos.z}, 0.28f, 0.18f, 0.34f, 16, col);
-        DrawSphere({pos.x, 0.62f, pos.z}, 0.18f, col);
+        DrawCylinder({pos.x, 0.20f, pos.z}, 0.24f, 0.16f, 0.30f, 12, col);
+        DrawSphere({pos.x, 0.62f, pos.z}, 0.17f, col);
+        DrawSphereWires({pos.x, 0.62f, pos.z}, 0.17f, 6, 8, edge);
     } else if (a == 2) {
-        DrawCylinder({pos.x, 0.16f, pos.z}, 0.28f, 0.22f, 0.34f, 16, col);
-        DrawCube({pos.x, 0.64f, pos.z}, 0.28f, 0.42f, 0.46f, col);
+        DrawCylinder({pos.x, 0.20f, pos.z}, 0.26f, 0.22f, 0.30f, 12, col);
+        DrawCube({pos.x, 0.68f, pos.z}, 0.26f, 0.36f, 0.44f, col);
+        DrawCubeWires({pos.x, 0.68f, pos.z}, 0.26f, 0.36f, 0.44f, edge);
     } else if (a == 3) {
-        DrawCylinder({pos.x, 0.16f, pos.z}, 0.28f, 0.20f, 0.54f, 16, col);
+        DrawCylinder({pos.x, 0.20f, pos.z}, 0.26f, 0.18f, 0.52f, 12, col);
         DrawSphere({pos.x, 0.84f, pos.z}, 0.16f, col);
-        DrawSphere({pos.x, 1.04f, pos.z}, 0.07f, trim);
+        DrawSphereWires({pos.x, 0.84f, pos.z}, 0.16f, 6, 8, edge);
     } else if (a == 4) {
-        DrawCylinder({pos.x, 0.16f, pos.z}, 0.30f, 0.26f, 0.54f, 16, col);
-        DrawCube({pos.x, 0.80f, pos.z}, 0.48f, 0.18f, 0.48f, col);
+        DrawCylinder({pos.x, 0.20f, pos.z}, 0.28f, 0.24f, 0.48f, 12, col);
+        DrawCube({pos.x, 0.78f, pos.z}, 0.44f, 0.18f, 0.44f, col);
+        DrawCubeWires({pos.x, 0.78f, pos.z}, 0.44f, 0.18f, 0.44f, edge);
     } else if (a == 5) {
-        DrawCylinder({pos.x, 0.16f, pos.z}, 0.32f, 0.22f, 0.72f, 16, col);
-        DrawSphere({pos.x, 0.98f, pos.z}, 0.20f, trim);
-        DrawSphere({pos.x, 1.18f, pos.z}, 0.08f, col);
+        DrawCylinder({pos.x, 0.20f, pos.z}, 0.30f, 0.20f, 0.68f, 12, col);
+        DrawSphere({pos.x, 1.00f, pos.z}, 0.20f, trim);
+        DrawSphereWires({pos.x, 1.00f, pos.z}, 0.20f, 6, 8, edge);
     } else if (a == 6) {
-        DrawCylinder({pos.x, 0.16f, pos.z}, 0.34f, 0.24f, 0.82f, 16, col);
-        DrawCube({pos.x, 1.14f, pos.z}, 0.10f, 0.30f, 0.10f, trim);
-        DrawCube({pos.x, 1.18f, pos.z}, 0.26f, 0.09f, 0.09f, trim);
+        DrawCylinder({pos.x, 0.20f, pos.z}, 0.32f, 0.22f, 0.78f, 12, col);
+        DrawCube({pos.x, 1.15f, pos.z}, 0.10f, 0.28f, 0.10f, trim);
+        DrawCube({pos.x, 1.18f, pos.z}, 0.26f, 0.08f, 0.08f, trim);
+        DrawCubeWires({pos.x, 1.15f, pos.z}, 0.10f, 0.28f, 0.10f, edge);
     }
 }
 
@@ -455,24 +550,25 @@ int main() {
 #ifdef __ANDROID__
         topPad = 60.0f;
 #endif
-        Rectangle resetBtn = { 20, topPad + 75, 160, 56 };
-        bool overHUD = CheckCollisionPointRec(GetMousePosition(), resetBtn);
+        Rectangle resetBtn = { 20, topPad + 75, 130, 50 };
+        bool overHUD = promoPending || CheckCollisionPointRec(GetMousePosition(), resetBtn);
 
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             touchStart = GetMousePosition();
             isDragging = false;
         }
 
-        if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
-            UpdateCamera(&cam, CAMERA_ORBITAL);
-        } else if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overHUD) {
-            if (Vector2Distance(GetMousePosition(), touchStart) > 12.0f) {
-                isDragging = true;
-                Vector2 d = GetMouseDelta();
-                Vector3 offset = Vector3Subtract(cam.position, cam.target);
-                offset = Vector3RotateByAxisAngle(offset, { 0, 1, 0 }, -d.x * 0.008f);
-                cam.position = Vector3Add(cam.target, offset);
-            }
+        // Smooth drag-only orbit (no auto-spin jitter)
+        bool rightDrag = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
+        bool leftDrag = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overHUD &&
+                        Vector2Distance(GetMousePosition(), touchStart) > 12.0f;
+
+        if (rightDrag || leftDrag) {
+            if (leftDrag) isDragging = true;
+            Vector2 d = GetMouseDelta();
+            Vector3 offset = Vector3Subtract(cam.position, cam.target);
+            offset = Vector3RotateByAxisAngle(offset, { 0, 1, 0 }, -d.x * 0.008f);
+            cam.position = Vector3Add(cam.target, offset);
         }
 
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && !isDragging && !overHUD && gs.whiteTurn && !gameOver) {
@@ -488,9 +584,15 @@ int main() {
                             if (gs.b[r][c] > 0) { selR = r; selC = c; }
                         } else if (gs.b[r][c] > 0) {
                             selR = r; selC = c;
-                        } else if (ApplyMove(selR, selC, r, c)) {
-                            selR = selC = -1;
-                            if (!gameOver) aiPending = true;
+                        } else if (IsLegalMoveInCache(selR, selC, r, c)) {
+                            if (IsPromotionMove(selR, selC, r)) {
+                                promoPending = true;
+                                promoR1 = selR; promoC1 = selC; promoR2 = r; promoC2 = c;
+                                selR = selC = -1;
+                            } else if (ApplyMove(selR, selC, r, c, 0)) {
+                                selR = selC = -1;
+                                if (!gameOver) aiPending = true;
+                            }
                         } else {
                             selR = selC = -1;
                         }
@@ -503,6 +605,8 @@ int main() {
         ClearBackground({ 22, 24, 30, 255 });
 
         BeginMode3D(cam);
+            DrawCube({ 0.0f, -0.32f, 0.0f }, 8.3f, 0.30f, 8.3f, { 55, 42, 32, 255 });
+
             for (int r = 0; r < 8; r++) {
                 for (int c = 0; c < 8; c++) {
                     Vector3 p = CellCenter(r, c);
@@ -510,12 +614,24 @@ int main() {
                     Color sq = light ? Color{ 212, 198, 172, 255 } : Color{ 98, 72, 54, 255 };
                     if (r == selR && c == selC) sq = Color{ 90, 180, 255, 255 };
                     else if (selR != -1 && IsLegalMoveInCache(selR, selC, r, c)) sq = Color{ 100, 210, 120, 255 };
-                    // Board top sits cleanly at y = 0.0f
-                    DrawCube({p.x, -0.15f, p.z}, 0.99f, 0.30f, 0.99f, sq);
+                    DrawCube({p.x, -0.15f, p.z}, 1.0f, 0.30f, 1.0f, sq);
                     if (gs.b[r][c] != 0) DrawPiece3D(gs.b[r][c], p);
                 }
             }
         EndMode3D();
+
+        // Crisp 2D piece badges so every piece is unmistakable from any angle
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                int p = gs.b[r][c];
+                if (p == 0) continue;
+                Vector3 top = { (c - 3.5f) * 1.0f, 1.32f, (r - 3.5f) * 1.0f };
+                Vector2 sc = GetWorldToScreen(top, cam);
+                char txt[2] = { (char)toupper(PieceChar(p)), '\0' };
+                Color fg = (p > 0) ? WHITE : Color{ 190, 200, 220, 255 };
+                DrawText(txt, (int)sc.x - 5, (int)sc.y - 10, 20, fg);
+            }
+        }
 
         DrawText(statusText.c_str(), 20, (int)topPad, 30, WHITE);
         if (!lastMoveText.empty()) {
@@ -527,6 +643,27 @@ int main() {
             RefreshStatus();
             aiPending = false;
             aiSource = "";
+        }
+        DrawText(TextFormat("Elo: %d (RD %d)", (int)roundf(playerElo), (int)roundf(playerRD)), 166, (int)topPad + 90, 20, WHITE);
+
+        // Promotion Picker (no auto-queen)
+        if (promoPending) {
+            float pw = 320, ph = 130;
+            float px = (GetScreenWidth() - pw) * 0.5f;
+            float py = (GetScreenHeight() - ph) * 0.5f;
+            DrawRectangle((int)px, (int)py, (int)pw, (int)ph, { 28, 30, 38, 240 });
+            DrawRectangleLines((int)px, (int)py, (int)pw, (int)ph, WHITE);
+            DrawText("Promote to:", (int)px + 20, (int)py + 16, 20, WHITE);
+
+            const char* labels[4] = { "Q", "R", "B", "N" };
+            const char codes[4] = { 'q', 'r', 'b', 'n' };
+            for (int i = 0; i < 4; i++) {
+                if (GuiButton({ px + 20 + i * 72, py + 54, 64, 56 }, labels[i])) {
+                    ApplyMove(promoR1, promoC1, promoR2, promoC2, codes[i]);
+                    promoPending = false;
+                    if (!gameOver) aiPending = true;
+                }
+            }
         }
 
         EndDrawing();
