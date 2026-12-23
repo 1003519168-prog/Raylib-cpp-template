@@ -30,8 +30,11 @@ extern "C" struct android_app* GetAndroidApp(void);
 #include <cstdlib>
 #include <cmath>
 #include <cctype>
-#include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <thread>
+#include <atomic>
+#include <mutex>
 
 // Pieces: >0 White, <0 Black. 1=P, 2=N, 3=B, 4=R, 5=Q, 6=K
 struct GameState {
@@ -40,6 +43,8 @@ struct GameState {
     bool wCastleK = true, wCastleQ = true;
     bool bCastleK = true, bCastleQ = true;
     int epR = -1, epC = -1; // En passant target square
+    int halfmoveClock = 0;  // For 50-move rule
+    int fullmoveNumber = 1;
 };
 
 struct Move {
@@ -60,7 +65,59 @@ static int   aiElo     = 400;    // Matches your earned rating (400..2400)
 
 static std::string statusText = "White to move";
 static std::string lastMoveText = "";
+static std::string apiKeyActive = "";
 static std::vector<Move> legalCache;
+
+// Async AI thread state (prevents UI freeze / Android ANR)
+static std::atomic<bool> aiThinking{false};
+static std::atomic<bool> aiResultReady{false};
+static std::mutex aiMutex;
+static bool aiResultOk = false;
+static Move aiResultMove = {0, 0, 0, 0, 0};
+static std::string aiResultSource = "";
+
+static std::string GetConfigPath() {
+#ifdef __ANDROID__
+    struct android_app* app = GetAndroidApp();
+    if (app && app->activity && app->activity->internalDataPath) {
+        return std::string(app->activity->internalDataPath) + "/config.json";
+    }
+#endif
+    return "config.json";
+}
+
+static void SaveApiKeyToJson(const std::string& key) {
+    if (key.empty() || key == "YOUR_GROQ_API_KEY_HERE") return;
+    std::ofstream out(GetConfigPath());
+    if (out.is_open()) {
+        out << "{\"groq_api_key\":\"" << key << "\"}";
+    }
+}
+
+static std::string LoadApiKeyFromJson() {
+    std::ifstream in(GetConfigPath());
+    if (!in.is_open()) return "";
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto pos = content.find("\"groq_api_key\"");
+    if (pos == std::string::npos) return "";
+    pos = content.find(':', pos);
+    if (pos == std::string::npos) return "";
+    pos = content.find('"', pos);
+    if (pos == std::string::npos) return "";
+    auto end = content.find('"', pos + 1);
+    if (end == std::string::npos) return "";
+    return content.substr(pos + 1, end - pos - 1);
+}
+
+static void InitApiKey() {
+    std::string hardcoded = GROQ_API_KEY;
+    if (!hardcoded.empty() && hardcoded != "YOUR_GROQ_API_KEY_HERE") {
+        apiKeyActive = hardcoded;
+        SaveApiKeyToJson(apiKeyActive);
+    } else {
+        apiKeyActive = LoadApiKeyFromJson();
+    }
+}
 
 static void ClampElo() {
     if (aiElo < 400) aiElo = 400;
@@ -81,6 +138,8 @@ static void ResetBoard() {
     gs.whiteTurn = true;
     gs.wCastleK = gs.wCastleQ = gs.bCastleK = gs.bCastleQ = true;
     gs.epR = gs.epC = -1;
+    gs.halfmoveClock = 0;
+    gs.fullmoveNumber = 1;
     selR = selC = -1;
     promoPending = false;
     gameOver = false;
@@ -134,7 +193,7 @@ static std::string BoardToFEN(const GameState& s) {
     } else {
         fen += " -";
     }
-    fen += " 0 1";
+    fen += " " + std::to_string(s.halfmoveClock) + " " + std::to_string(s.fullmoveNumber);
     return fen;
 }
 
@@ -183,16 +242,45 @@ static bool IsInCheck(const GameState& s, bool whiteKing) {
     return true;
 }
 
+static bool IsInsufficientMaterial(const GameState& s) {
+    int minors = 0;
+    int bishopColor[2] = { -1, -1 };
+    int bishops = 0;
+    for (int r = 0; r < 8; r++) {
+        for (int c = 0; c < 8; c++) {
+            int a = abs(s.b[r][c]);
+            if (a == 0 || a == 6) continue;
+            if (a == 1 || a == 4 || a == 5) return false; // pawn, rook, or queen exists
+            if (a == 2) minors++;
+            if (a == 3) {
+                minors++;
+                if (bishops < 2) bishopColor[bishops] = (r + c) % 2;
+                bishops++;
+            }
+        }
+    }
+    if (minors <= 1) return true; // K vs K, K+B vs K, K+N vs K
+    if (minors == 2 && bishops == 2 && bishopColor[0] == bishopColor[1]) return true; // same-color bishops
+    return false;
+}
+
 static GameState MakeMoveCopy(const GameState& s, const Move& m) {
     GameState n = s;
     int p = n.b[m.r1][m.c1];
+    int captured = n.b[m.r2][m.c2];
     n.b[m.r2][m.c2] = p;
     n.b[m.r1][m.c1] = 0;
 
     // En passant capture
-    if (abs(p) == 1 && m.r2 == s.epR && m.c2 == s.epC) {
+    bool isEP = (abs(p) == 1 && m.r2 == s.epR && m.c2 == s.epC);
+    if (isEP) {
         n.b[m.r1][m.c2] = 0;
     }
+
+    // Halfmove clock & fullmove counter
+    if (abs(p) == 1 || captured != 0 || isEP) n.halfmoveClock = 0;
+    else n.halfmoveClock++;
+    if (!s.whiteTurn) n.fullmoveNumber++;
 
     // Castling rook move
     if (abs(p) == 6 && abs(m.c2 - m.c1) == 2) {
@@ -318,7 +406,6 @@ static std::string MoveToUCI(int r1, int c1, int r2, int c2, char promo) {
 }
 
 static void UpdateGlicko(float score) {
-    // score: 1.0 = win, 0.5 = draw, 0.0 = loss
     const float q = 0.00575646273f; // ln(10) / 400
     float oppRD = 100.0f;
     float g = 1.0f / sqrtf(1.0f + 3.0f * q * q * oppRD * oppRD / (PI * PI));
@@ -360,6 +447,18 @@ static void RefreshStatus() {
             int diff = (int)roundf(playerElo) - oldElo;
             statusText = TextFormat("Stalemate (%s%d Elo)", diff >= 0 ? "+" : "", diff);
         }
+    } else if (IsInsufficientMaterial(gs)) {
+        gameOver = true;
+        int oldElo = (int)roundf(playerElo);
+        UpdateGlicko(0.5f);
+        int diff = (int)roundf(playerElo) - oldElo;
+        statusText = TextFormat("Draw: Insufficient (%s%d)", diff >= 0 ? "+" : "", diff);
+    } else if (gs.halfmoveClock >= 100) {
+        gameOver = true;
+        int oldElo = (int)roundf(playerElo);
+        UpdateGlicko(0.5f);
+        int diff = (int)roundf(playerElo) - oldElo;
+        statusText = TextFormat("Draw: 50-move (%s%d)", diff >= 0 ? "+" : "", diff);
     } else {
         if (inChk) statusText = gs.whiteTurn ? "White in CHECK!" : "Black in CHECK!";
         else statusText = gs.whiteTurn ? "White to move" : "Black thinking...";
@@ -382,33 +481,51 @@ static int PieceValue(int p) {
     return 0;
 }
 
-static bool TryLocalAI(std::string& outSource) {
-    if (legalCache.empty()) return false;
-    int randomChance = (aiElo < 900) ? 55 : (aiElo < 1300) ? 25 : 5;
-    Move pick;
+static bool PickLocalAIMove(const GameState& s, const std::vector<Move>& moves, int elo, Move& outMove) {
+    if (moves.empty()) return false;
+    int randomChance = (elo < 900) ? 55 : (elo < 1300) ? 25 : 5;
     if (GetRandomValue(1, 100) <= randomChance) {
-        pick = legalCache[GetRandomValue(0, (int)legalCache.size() - 1)];
+        outMove = moves[GetRandomValue(0, (int)moves.size() - 1)];
     } else {
         int bestScore = -999;
         std::vector<Move> best;
-        for (const auto& m : legalCache) {
-            int score = PieceValue(gs.b[m.r2][m.c2]) * 10 + (m.r2 - m.r1);
+        for (const auto& m : moves) {
+            int score = PieceValue(s.b[m.r2][m.c2]) * 10 + (m.r2 - m.r1);
             if (score > bestScore) { bestScore = score; best.clear(); best.push_back(m); }
             else if (score == bestScore) best.push_back(m);
         }
-        pick = best[GetRandomValue(0, (int)best.size() - 1)];
+        outMove = best[GetRandomValue(0, (int)best.size() - 1)];
     }
-    if (IsPromotionMove(pick.r1, pick.c1, pick.r2)) pick.promo = 'q';
-    if (outSource.empty()) outSource = "Local AI";
-    return ApplyMove(pick.r1, pick.c1, pick.r2, pick.c2, pick.promo);
+    int p = s.b[outMove.r1][outMove.c1];
+    if ((p == 1 && outMove.r2 == 0) || (p == -1 && outMove.r2 == 7)) outMove.promo = 'q';
+    return true;
+}
+
+static std::string ExtractJsonContent(const std::string& resp) {
+    auto pos = resp.find("\"content\"");
+    if (pos == std::string::npos) return "";
+    pos = resp.find(':', pos);
+    if (pos == std::string::npos) return "";
+    while (pos + 1 < resp.size() && isspace((unsigned char)resp[pos + 1])) pos++;
+    if (pos + 1 >= resp.size() || resp[pos + 1] != '"') return "";
+    pos += 2;
+    std::string text;
+    while (pos < resp.size() && resp[pos] != '"') {
+        if (resp[pos] == '\\' && pos + 1 < resp.size()) {
+            pos++;
+            text += resp[pos++];
+        } else {
+            text += resp[pos++];
+        }
+    }
+    return text;
 }
 
 #ifdef _WIN32
-static std::string CallGroqAPI(const std::string& key, const std::string& fen, int elo) {
+static int CallGroqAPI(const std::string& key, const std::string& fen, int elo, std::string& outResp) {
     float temp = 0.9f - (float)(elo - 400) / 2500.0f;
     if (temp < 0.1f) temp = 0.1f;
     if (temp > 0.95f) temp = 0.95f;
-
     char tempBuf[16];
     snprintf(tempBuf, sizeof(tempBuf), "%.2f", temp);
 
@@ -422,38 +539,41 @@ static std::string CallGroqAPI(const std::string& key, const std::string& fen, i
     std::wstring headers = L"Content-Type: application/json\r\nAuthorization: Bearer " + wkey + L"\r\n";
 
     HINTERNET hSession = WinHttpOpen(L"RaylibChess/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
-    if (!hSession) return "";
+    if (!hSession) return 0;
+    WinHttpSetTimeouts(hSession, 8000, 8000, 8000, 8000);
     HINTERNET hConnect = WinHttpConnect(hSession, L"api.groq.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) { WinHttpCloseHandle(hSession); return ""; }
+    if (!hConnect) { WinHttpCloseHandle(hSession); return 0; }
     HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", L"/openai/v1/chat/completions",
                                         NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!hReq) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return ""; }
+    if (!hReq) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return 0; }
 
+    DWORD statusCode = 0;
     BOOL ok = WinHttpSendRequest(hReq, headers.c_str(), (DWORD)headers.size(),
                                  (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0);
-    std::string resp;
     if (ok && WinHttpReceiveResponse(hReq, NULL)) {
+        DWORD sz = sizeof(statusCode);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
             std::string chunk(avail, '\0');
             DWORD read = 0;
             WinHttpReadData(hReq, &chunk[0], avail, &read);
-            resp.append(chunk.data(), read);
+            outResp.append(chunk.data(), read);
         }
     }
     WinHttpCloseHandle(hReq);
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
-    return resp;
+    return (int)statusCode;
 }
 #endif
 
 #ifdef __ANDROID__
-static std::string CallGroqAPI(const std::string& key, const std::string& fen, int elo) {
+static int CallGroqAPI(const std::string& key, const std::string& fen, int elo, std::string& outResp) {
     float temp = 0.9f - (float)(elo - 400) / 2500.0f;
     if (temp < 0.1f) temp = 0.1f;
     if (temp > 0.95f) temp = 0.95f;
-
     char tempBuf[16];
     snprintf(tempBuf, sizeof(tempBuf), "%.2f", temp);
 
@@ -464,116 +584,153 @@ static std::string CallGroqAPI(const std::string& key, const std::string& fen, i
         ". Reply with ONLY one legal Black move in UCI format (e.g. e7e5 or e7e8q). No explanation.\"}]}";
 
     struct android_app* app = GetAndroidApp();
-    if (!app || !app->activity || !app->activity->vm) return "";
+    if (!app || !app->activity || !app->activity->vm) return 0;
 
     JNIEnv* env = nullptr;
     bool attached = false;
     JavaVM* vm = app->activity->vm;
     if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) {
-        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return "";
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return 0;
         attached = true;
     }
 
-    std::string result;
-    do {
-        jclass urlClass = env->FindClass("java/net/URL");
-        jmethodID urlCtor = env->GetMethodID(urlClass, "<init>", "(Ljava/lang/String;)V");
-        jstring jUrlStr = env->NewStringUTF("https://api.groq.com/openai/v1/chat/completions");
-        jobject urlObj = env->NewObject(urlClass, urlCtor, jUrlStr);
+    int httpCode = 0;
+    if (env->PushLocalFrame(32) == 0) {
+        do {
+            jclass urlClass = env->FindClass("java/net/URL");
+            jmethodID urlCtor = env->GetMethodID(urlClass, "<init>", "(Ljava/lang/String;)V");
+            jstring jUrlStr = env->NewStringUTF("https://api.groq.com/openai/v1/chat/completions");
+            jobject urlObj = env->NewObject(urlClass, urlCtor, jUrlStr);
 
-        jmethodID openConn = env->GetMethodID(urlClass, "openConnection", "()Ljava/net/URLConnection;");
-        jobject conn = env->CallObjectMethod(urlObj, openConn);
-        jclass httpClass = env->FindClass("java/net/HttpURLConnection");
+            jmethodID openConn = env->GetMethodID(urlClass, "openConnection", "()Ljava/net/URLConnection;");
+            jobject conn = env->CallObjectMethod(urlObj, openConn);
+            jclass httpClass = env->FindClass("java/net/HttpURLConnection");
 
-        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setRequestMethod", "(Ljava/lang/String;)V"),
-                            env->NewStringUTF("POST"));
-        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setDoOutput", "(Z)V"), JNI_TRUE);
-        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setConnectTimeout", "(I)V"), 8000);
-        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setReadTimeout", "(I)V"), 8000);
+            env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setRequestMethod", "(Ljava/lang/String;)V"),
+                                env->NewStringUTF("POST"));
+            env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setDoOutput", "(Z)V"), JNI_TRUE);
+            env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setConnectTimeout", "(I)V"), 8000);
+            env->CallVoidMethod(conn, env->GetMethodID(httpClass, "setReadTimeout", "(I)V"), 8000);
 
-        jmethodID setHeader = env->GetMethodID(httpClass, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
-        env->CallVoidMethod(conn, setHeader, env->NewStringUTF("Content-Type"), env->NewStringUTF("application/json"));
-        std::string auth = "Bearer " + key;
-        env->CallVoidMethod(conn, setHeader, env->NewStringUTF("Authorization"), env->NewStringUTF(auth.c_str()));
+            jmethodID setHeader = env->GetMethodID(httpClass, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
+            env->CallVoidMethod(conn, setHeader, env->NewStringUTF("Content-Type"), env->NewStringUTF("application/json"));
+            std::string auth = "Bearer " + key;
+            env->CallVoidMethod(conn, setHeader, env->NewStringUTF("Authorization"), env->NewStringUTF(auth.c_str()));
 
-        jobject outStream = env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getOutputStream", "()Ljava/io/OutputStream;"));
-        jclass outClass = env->FindClass("java/io/OutputStream");
-        jbyteArray jBody = env->NewByteArray((jsize)body.size());
-        env->SetByteArrayRegion(jBody, 0, (jsize)body.size(), (const jbyte*)body.data());
-        env->CallVoidMethod(outStream, env->GetMethodID(outClass, "write", "([B)V"), jBody);
-        env->CallVoidMethod(outStream, env->GetMethodID(outClass, "flush", "()V"));
-        env->CallVoidMethod(outStream, env->GetMethodID(outClass, "close", "()V"));
+            jobject outStream = env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getOutputStream", "()Ljava/io/OutputStream;"));
+            if (!outStream || env->ExceptionCheck()) { env->ExceptionClear(); break; }
+            jclass outClass = env->FindClass("java/io/OutputStream");
+            jbyteArray jBody = env->NewByteArray((jsize)body.size());
+            env->SetByteArrayRegion(jBody, 0, (jsize)body.size(), (const jbyte*)body.data());
+            env->CallVoidMethod(outStream, env->GetMethodID(outClass, "write", "([B)V"), jBody);
+            env->CallVoidMethod(outStream, env->GetMethodID(outClass, "flush", "()V"));
+            env->CallVoidMethod(outStream, env->GetMethodID(outClass, "close", "()V"));
 
-        if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
-        jint code = env->CallIntMethod(conn, env->GetMethodID(httpClass, "getResponseCode", "()I"));
-        jobject inStream = (code >= 200 && code < 300)
-            ? env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getInputStream", "()Ljava/io/InputStream;"))
-            : env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getErrorStream", "()Ljava/io/InputStream;"));
-        if (!inStream || env->ExceptionCheck()) { env->ExceptionClear(); break; }
+            if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+            httpCode = (int)env->CallIntMethod(conn, env->GetMethodID(httpClass, "getResponseCode", "()I"));
+            jobject inStream = (httpCode >= 200 && httpCode < 300)
+                ? env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getInputStream", "()Ljava/io/InputStream;"))
+                : env->CallObjectMethod(conn, env->GetMethodID(httpClass, "getErrorStream", "()Ljava/io/InputStream;"));
+            if (!inStream || env->ExceptionCheck()) { env->ExceptionClear(); break; }
 
-        jclass inClass = env->FindClass("java/io/InputStream");
-        jmethodID readMethod = env->GetMethodID(inClass, "read", "([B)I");
-        jbyteArray buf = env->NewByteArray(1024);
-        while (true) {
-            jint n = env->CallIntMethod(inStream, readMethod, buf);
-            if (n <= 0) break;
-            jbyte* bytes = env->GetByteArrayElements(buf, nullptr);
-            result.append((const char*)bytes, (size_t)n);
-            env->ReleaseByteArrayElements(buf, bytes, JNI_ABORT);
-        }
-        env->CallVoidMethod(inStream, env->GetMethodID(inClass, "close", "()V"));
-        env->CallVoidMethod(conn, env->GetMethodID(httpClass, "disconnect", "()V"));
-    } while (false);
+            jclass inClass = env->FindClass("java/io/InputStream");
+            jmethodID readMethod = env->GetMethodID(inClass, "read", "([B)I");
+            jbyteArray buf = env->NewByteArray(1024);
+            while (true) {
+                jint n = env->CallIntMethod(inStream, readMethod, buf);
+                if (n <= 0) break;
+                jbyte* bytes = env->GetByteArrayElements(buf, nullptr);
+                outResp.append((const char*)bytes, (size_t)n);
+                env->ReleaseByteArrayElements(buf, bytes, JNI_ABORT);
+            }
+            env->CallVoidMethod(inStream, env->GetMethodID(inClass, "close", "()V"));
+            env->CallVoidMethod(conn, env->GetMethodID(httpClass, "disconnect", "()V"));
+        } while (false);
 
-    if (env->ExceptionCheck()) env->ExceptionClear();
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+    }
+
     if (attached) vm->DetachCurrentThread();
-    return result;
+    return httpCode;
 }
 #endif
 
-#if defined(_WIN32) || defined(__ANDROID__)
-static bool TryGroqMove(std::string& outSource) {
-    std::string key = GROQ_API_KEY;
-    if (key.empty() || key == "YOUR_GROQ_API_KEY_HERE") {
-        outSource = "Local (No Key)";
-        return false;
-    }
-
-    std::string resp = CallGroqAPI(key, BoardToFEN(gs), aiElo);
-    if (resp.empty()) {
-        outSource = "Local (HTTP Fail)";
-        return false;
-    }
-    auto pos = resp.find("\"content\":\"");
-    if (pos == std::string::npos) {
-        outSource = "Local (Bad API Resp)";
-        return false;
-    }
-    pos += 11;
-    std::string text;
-    while (pos < resp.size() && resp[pos] != '"') text += resp[pos++];
-
+static bool TryFindLegalMoveInText(const std::string& text, const std::vector<Move>& legal, Move& outMove) {
     for (size_t i = 0; i + 3 < text.size(); i++) {
-        char fc = (char)tolower(text[i]), fr = text[i + 1];
-        char tc = (char)tolower(text[i + 2]), tr = text[i + 3];
+        char fc = (char)tolower((unsigned char)text[i]);
+        char fr = text[i + 1];
+        char tc = (char)tolower((unsigned char)text[i + 2]);
+        char tr = text[i + 3];
         if (fc >= 'a' && fc <= 'h' && fr >= '1' && fr <= '8' &&
             tc >= 'a' && tc <= 'h' && tr >= '1' && tr <= '8') {
             int c1 = fc - 'a', r1 = '8' - fr, c2 = tc - 'a', r2 = '8' - tr;
             char promo = 0;
             if (i + 4 < text.size()) {
-                char pc = (char)tolower(text[i + 4]);
+                char pc = (char)tolower((unsigned char)text[i + 4]);
                 if (pc == 'q' || pc == 'r' || pc == 'b' || pc == 'n') promo = pc;
             }
-            if (ApplyMove(r1, c1, r2, c2, promo)) {
-                outSource = TextFormat("Groq %d", aiElo);
-                return true;
+            for (const auto& m : legal) {
+                if (m.r1 == r1 && m.c1 == c1 && m.r2 == r2 && m.c2 == c2) {
+                    outMove = {r1, c1, r2, c2, promo};
+                    return true;
+                }
             }
         }
     }
-    outSource = "Local (Groq Illegal)";
     return false;
 }
+
+static void StartAsyncAI() {
+    if (aiThinking.load()) return;
+    aiThinking.store(true);
+    aiResultReady.store(false);
+
+    GameState snapshot = gs;
+    std::vector<Move> legalSnap = legalCache;
+    std::string keySnap = apiKeyActive;
+    int eloSnap = aiElo;
+
+    std::thread([snapshot, legalSnap, keySnap, eloSnap]() {
+        Move chosen = {0, 0, 0, 0, 0};
+        bool ok = false;
+        std::string source = "Local AI";
+
+#if defined(_WIN32) || defined(__ANDROID__)
+        if (keySnap.empty() || keySnap == "YOUR_GROQ_API_KEY_HERE") {
+            source = "Local (No Key)";
+        } else {
+            std::string resp;
+            int httpCode = CallGroqAPI(keySnap, BoardToFEN(snapshot), eloSnap, resp);
+            if (httpCode < 200 || httpCode >= 300) {
+                source = "Local (HTTP " + std::to_string(httpCode) + ")";
+            } else {
+                std::string text = ExtractJsonContent(resp);
+                if (text.empty()) {
+                    source = "Local (Bad API Resp)";
+                } else if (TryFindLegalMoveInText(text, legalSnap, chosen)) {
+                    ok = true;
+                    source = "Groq " + std::to_string(eloSnap);
+                } else {
+                    source = "Local (Groq Illegal)";
+                }
+            }
+        }
 #endif
+        if (!ok) {
+            ok = PickLocalAIMove(snapshot, legalSnap, eloSnap, chosen);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(aiMutex);
+            aiResultOk = ok;
+            aiResultMove = chosen;
+            aiResultSource = source;
+        }
+        aiResultReady.store(true);
+        aiThinking.store(false);
+    }).detach();
+}
 
 static Vector3 CellCenter(int r, int c) {
     return { (c - 3.5f) * 1.0f, 0.0f, (r - 3.5f) * 1.0f };
@@ -587,7 +744,6 @@ static void DrawPiece3D(int p, Vector3 pos) {
     int a = abs(p);
     float by = pos.y;
 
-    // Base sits cleanly above the board at pos.y (0.08f) with zero Z-fighting
     DrawCylinder({pos.x, by, pos.z}, 0.36f, 0.32f, 0.14f, 12, trim);
     DrawCylinderWires({pos.x, by, pos.z}, 0.36f, 0.32f, 0.14f, 12, edge);
 
@@ -629,7 +785,8 @@ int main() {
     SetTargetFPS(60);
     rlSetClipPlanes(0.5, 50.0); // Fixes mobile 16-bit depth buffer tearing
 
-    // Multiples of 10 keep built-in font crisp (no blur, no .ttf needed)
+    InitApiKey();
+
     GuiSetStyle(DEFAULT, TEXT_SIZE, 20);
     GuiSetStyle(DEFAULT, BASE_COLOR_NORMAL, 0x2b2b2bff);
     GuiSetStyle(DEFAULT, TEXT_COLOR_NORMAL, 0xffffffff);
@@ -645,13 +802,30 @@ int main() {
 
     ResetBoard();
     RefreshStatus();
-    bool aiPending = false;
     std::string aiSource = "";
 
     Vector2 touchStart = { 0 };
     bool isDragging = false;
 
     while (!WindowShouldClose()) {
+        // Apply completed background AI move safely on the main thread
+        if (aiResultReady.load()) {
+            aiResultReady.store(false);
+            Move m;
+            bool ok = false;
+            std::string src;
+            {
+                std::lock_guard<std::mutex> lock(aiMutex);
+                ok = aiResultOk;
+                m = aiResultMove;
+                src = aiResultSource;
+            }
+            if (ok && !gs.whiteTurn && !gameOver) {
+                aiSource = src;
+                ApplyMove(m.r1, m.c1, m.r2, m.c2, m.promo);
+            }
+        }
+
         float topPad = 20.0f;
 #ifdef __ANDROID__
         topPad = 60.0f;
@@ -664,7 +838,7 @@ int main() {
             isDragging = false;
         }
 
-        // Smooth drag-only orbit (no auto-spin jitter)
+        // Smooth drag-only orbit
         bool rightDrag = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
         bool leftDrag = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overHUD &&
                         Vector2Distance(GetMousePosition(), touchStart) > 12.0f;
@@ -677,7 +851,8 @@ int main() {
             cam.position = Vector3Add(cam.target, offset);
         }
 
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && !isDragging && !overHUD && gs.whiteTurn && !gameOver) {
+        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && !isDragging && !overHUD &&
+            gs.whiteTurn && !gameOver && !aiThinking.load()) {
             Ray ray = GetScreenToWorldRay(GetMousePosition(), cam);
             if (fabs(ray.direction.y) > 0.0001f) {
                 float t = -ray.position.y / ray.direction.y;
@@ -697,7 +872,7 @@ int main() {
                                 selR = selC = -1;
                             } else if (ApplyMove(selR, selC, r, c, 0)) {
                                 selR = selC = -1;
-                                if (!gameOver) aiPending = true;
+                                if (!gameOver) StartAsyncAI();
                             }
                         } else {
                             selR = selC = -1;
@@ -711,7 +886,6 @@ int main() {
         ClearBackground({ 22, 24, 30, 255 });
 
         BeginMode3D(cam);
-            // Solid board frame strictly BELOW the squares (top at y = -0.25f)
             DrawCube({ 0.0f, -0.35f, 0.0f }, 8.4f, 0.20f, 8.4f, { 45, 34, 26, 255 });
 
             for (int r = 0; r < 8; r++) {
@@ -722,7 +896,6 @@ int main() {
                     if (r == selR && c == selC) sq = Color{ 90, 180, 255, 255 };
                     else if (selR != -1 && IsLegalMoveInCache(selR, selC, r, c)) sq = Color{ 100, 210, 120, 255 };
 
-                    // Squares sit from y = -0.20f to y = 0.00f, 0.98f wide (zero overlapping faces)
                     DrawCube({ p.x, -0.10f, p.z }, 0.98f, 0.20f, 0.98f, sq);
 
                     if (gs.b[r][c] != 0) {
@@ -732,65 +905,8 @@ int main() {
             }
         EndMode3D();
 
-        // Crisp 2D piece badges so every piece is unmistakable from any angle
+        // Crisp 2D piece badges
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
                 int p = gs.b[r][c];
                 if (p == 0) continue;
-                Vector3 top = { (c - 3.5f) * 1.0f, 1.40f, (r - 3.5f) * 1.0f };
-                Vector2 sc = GetWorldToScreen(top, cam);
-                char txt[2] = { (char)toupper(PieceChar(p)), '\0' };
-                Color fg = (p > 0) ? WHITE : Color{ 190, 200, 220, 255 };
-                DrawText(txt, (int)sc.x - 5, (int)sc.y - 10, 20, fg);
-            }
-        }
-
-        DrawText(statusText.c_str(), 20, (int)topPad, 30, WHITE);
-        if (!lastMoveText.empty()) {
-            DrawText(TextFormat("Last: %s (%s)", lastMoveText.c_str(), aiSource.c_str()), 20, (int)topPad + 38, 20, LIGHTGRAY);
-        }
-
-        if (GuiButton(resetBtn, "Reset")) {
-            ResetBoard();
-            RefreshStatus();
-            aiPending = false;
-            aiSource = "";
-        }
-        DrawText(TextFormat("Elo: %d (RD %d)", (int)roundf(playerElo), (int)roundf(playerRD)), 166, (int)topPad + 90, 20, WHITE);
-
-        // Promotion Picker (no auto-queen)
-        if (promoPending) {
-            float pw = 320, ph = 130;
-            float px = (GetScreenWidth() - pw) * 0.5f;
-            float py = (GetScreenHeight() - ph) * 0.5f;
-            DrawRectangle((int)px, (int)py, (int)pw, (int)ph, { 28, 30, 38, 240 });
-            DrawRectangleLines((int)px, (int)py, (int)pw, (int)ph, WHITE);
-            DrawText("Promote to:", (int)px + 20, (int)py + 16, 20, WHITE);
-
-            const char* labels[4] = { "Q", "R", "B", "N" };
-            const char codes[4] = { 'q', 'r', 'b', 'n' };
-            for (int i = 0; i < 4; i++) {
-                if (GuiButton({ px + 20 + i * 72, py + 54, 64, 56 }, labels[i])) {
-                    ApplyMove(promoR1, promoC1, promoR2, promoC2, codes[i]);
-                    promoPending = false;
-                    if (!gameOver) aiPending = true;
-                }
-            }
-        }
-
-        EndDrawing();
-
-        if (aiPending && !gameOver) {
-            aiPending = false;
-            aiSource = "";
-            bool moved = false;
-#if defined(_WIN32) || defined(__ANDROID__)
-            moved = TryGroqMove(aiSource);
-#endif
-            if (!moved) TryLocalAI(aiSource);
-        }
-    }
-
-    CloseWindow();
-    return 0;
-}
